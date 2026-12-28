@@ -89,8 +89,6 @@ class OverlayBarFrame(QFrame):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "_content"):
-            self._content.setGeometry(0, 0, self.SIDEBAR_WIDTH, self.height())
         self._update_mask()
 
     def reset_for_dock(self):
@@ -171,9 +169,9 @@ class ScreenshotBlinkOverlay(QFrame):
         self.setWindowFlags(
             Qt.WindowType.Tool |
             Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.WindowStaysOnTopHint |
             Qt.WindowType.WindowTransparentForInput
         )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
 

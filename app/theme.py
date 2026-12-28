@@ -1,4 +1,5 @@
 import os
+from functools import lru_cache
 from PyQt6.QtCore import Qt, QByteArray
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
@@ -34,11 +35,11 @@ def get_windows_accent_color() -> str:
                 pass
     return "#6366f1"
 
-def extract_dominant_color_from_image(image_path: str) -> str | None:
+def extract_dominant_color_from_image(source) -> str | None:
     """Sample a small image via QImage and return a vibrant, readable hex accent color."""
     try:
         from PyQt6.QtGui import QImage
-        img = QImage(image_path)
+        img = source if isinstance(source, QImage) else QImage(source)
         if img.isNull():
             return None
         scaled = img.scaled(32, 18, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
@@ -109,6 +110,7 @@ SVG_ICONS = {
     "trash": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>',
 }
 
+@lru_cache(maxsize=128)
 def make_icon(name: str, color: str = "#f0f0f5", size: int = 18) -> QIcon:
     svg_data = SVG_ICONS[name].replace("currentColor", color)
     renderer = QSvgRenderer(QByteArray(svg_data.encode("utf-8")))

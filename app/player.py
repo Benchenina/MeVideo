@@ -1,12 +1,13 @@
 import os
 import json
+import ctypes
 import random
 import time
 from pathlib import Path
 from PyQt6.QtCore import Qt, QTimer, QPoint, QEvent, QSize, QRect, QFile, QStandardPaths
 from PyQt6.QtGui import (
     QMouseEvent, QWheelEvent, QDragEnterEvent, QDropEvent, QKeyEvent,
-    QAction, QColor, QKeySequence, QRegion, QPainterPath, QCursor
+    QAction, QColor, QKeySequence, QRegion, QPainterPath, QCursor, QImage
 )
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -14,18 +15,38 @@ from PyQt6.QtWidgets import (
     QSizeGrip, QFrame, QMessageBox, QDialog, QInputDialog, QKeySequenceEdit, QSpinBox
 )
 from app.config import (
-    app_dir, mpv, CONFIG_DIR, HISTORY_FILE, FAVORITES_FILE,
+    app_dir, mpv, HISTORY_FILE, FAVORITES_FILE,
     PLAYLISTS_FILE, SETTINGS_FILE, VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS,
     DEFAULT_SHORTCUTS, DEFAULT_SETTINGS
 )
 from app.theme import (
     get_windows_accent_color, extract_dominant_color_from_image,
-    make_icon, format_time, lighten_hex, _blend_qcolor, _accent_gradient_css
+    make_icon, format_time, lighten_hex, _accent_gradient_css
 )
 from app.widgets import SeekSlider, OverlayBarFrame, RoundedContainer, ScreenshotBlinkOverlay
 from app.overlays import SideNavArrow, VolumeOSD, FavoriteOSD
 from app.sidebar import AnimatedSideBar
 from app.dialogs import SettingsDialog, AudioMixerDialog
+
+_user32 = None
+if os.name == "nt":
+    from ctypes import wintypes
+    _user32 = ctypes.WinDLL("user32")
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    _user32.WindowFromPoint.restype = wintypes.HWND
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+
+# The only event types the application-wide filter cares about
+_FILTERED_EVENTS = frozenset((
+    QEvent.Type.KeyPress, QEvent.Type.MouseMove,
+    QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+))
+
 
 class MeVideo(QMainWindow):
     RESIZE_MARGIN = 8
@@ -91,6 +112,19 @@ class MeVideo(QMainWindow):
         self.controls_visible = True
         self.top_bar_visible = True
         self._app_menu_closed_at = 0.0
+        self._applied_css = None
+        self._last_hover_key = None
+        self._was_minimized = False
+        self._override_cursor_active = False
+        self._loaded_at = 0.0
+        self._playing_icon = False
+        self._wheel_accum = 0
+        self._mixer_state = {}
+        self._closing = False
+        self._title_restore_timer = QTimer(self)
+        self._title_restore_timer.setSingleShot(True)
+        self._title_restore_timer.setInterval(2500)
+        self._title_restore_timer.timeout.connect(self._restore_title)
 
         self._build_ui()
         self._init_mpv()
@@ -240,27 +274,26 @@ class MeVideo(QMainWindow):
 
     def _sample_video_accent_color(self, force: bool = False):
         if (
-            not self.settings.get("match_video_accent", False)
+            self._closing
+            or not self.settings.get("match_video_accent", False)
             or not self.current_file
             or not self.mpv
             or self._sampling_accent
         ):
             return
         now = time.monotonic()
-        cooldown = 0.8 if force else 1.8
-        if not force and (now - self._last_video_color_sample < cooldown):
+        if not force and (now - self._last_video_color_sample < 1.8):
             return
         self._sampling_accent = True
         self._last_video_color_sample = now
-        tmp_path = str(CONFIG_DIR / "_accent_sample.jpg")
         try:
-            if hasattr(self.mpv, "command"):
-                self.mpv.command("screenshot-to-file", tmp_path, "video")
-            elif hasattr(self.mpv, "screenshot_to_file"):
-                self.mpv.screenshot_to_file(tmp_path, "video")
-            else:
+            # Grab the frame straight into memory: no JPEG encode or temp file
+            shot = self.mpv.command("screenshot-raw", "video")
+            if shot.get("format") != "bgr0":
                 return
-            col = extract_dominant_color_from_image(tmp_path)
+            data = shot["data"]  # must outlive the QImage that wraps it
+            image = QImage(data, shot["w"], shot["h"], shot["stride"], QImage.Format.Format_RGB32)
+            col = extract_dominant_color_from_image(image)
             if col and (
                 force
                 or not self._video_accent_color
@@ -272,11 +305,6 @@ class MeVideo(QMainWindow):
             pass
         finally:
             self._sampling_accent = False
-            try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except Exception:
-                pass
 
     def _update_window_mask(self):
         if self.is_fullscreen or self.isMaximized():
@@ -316,28 +344,87 @@ class MeVideo(QMainWindow):
 
     def moveEvent(self, event):
         super().moveEvent(event)
+        self._position_fullscreen_bars()
         self.sidebar.reposition(self.geometry())
         self._position_side_arrows()
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange:
-            if self.is_fullscreen and not (self.windowState() & Qt.WindowState.WindowFullScreen):
+        if event.type() != QEvent.Type.WindowStateChange or not hasattr(self, "cursor_hide_timer"):
+            return
+        state = self.windowState()
+        if state & Qt.WindowState.WindowMinimized:
+            self._on_minimized()
+        else:
+            # Fullscreen was ended by the OS (e.g. a window-manager shortcut)
+            if self.is_fullscreen and not (state & Qt.WindowState.WindowFullScreen):
                 self.is_fullscreen = False
                 was_max = self._was_maximized_before_fullscreen
                 self._was_maximized_before_fullscreen = False
-                self._ensure_bottom_bar_visible_on_exit_fullscreen()
-                self.size_grip.show()
-                self._apply_styles(fullscreen=False)
-                self.fs_btn.setIcon(make_icon("fullscreen", "#f0f0f5", 16))
-                self._apply_resize_cursor(None)
+                self._leave_fullscreen_ui()
                 if was_max:
                     self.setWindowState(
                         (self.windowState() & ~Qt.WindowState.WindowFullScreen)
                         | Qt.WindowState.WindowMaximized
                     )
                     QTimer.singleShot(0, self.showMaximized)
-            self._update_window_mask()
+            if self._was_minimized:
+                self._on_restored()
+        self._update_window_mask()
+
+    def _on_minimized(self):
+        """Put away every floating overlay so nothing is left on screen."""
+        if self._was_minimized:
+            return
+        self._was_minimized = True
+        self.cursor_hide_timer.stop()
+        self._restore_fullscreen_cursor()
+        for w in (self.left_arrow_btn, self.right_arrow_btn, self.volume_osd,
+                  self.favorite_osd, self.screenshot_blink, self.sidebar):
+            w.hide()
+        # A hidden button never receives a leave event; clear its stuck hover state
+        for bar in (self.title_bar, self.control_bar):
+            for btn in bar.findChildren(QPushButton):
+                btn.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+        if self.is_fullscreen:
+            self.hide_timer.stop()
+            for bar in (self.title_bar, self.control_bar):
+                bar._fade_timer.stop()
+                bar._fade_dir = 0
+                bar.hide()
+            self.controls_visible = False
+            self.top_bar_visible = False
+
+    def _on_restored(self):
+        self._was_minimized = False
+        if self.sidebar.is_open:
+            self.sidebar.show()
+            self.sidebar.reposition(self.geometry())
+        if self.is_fullscreen:
+            self._position_fullscreen_bars()
+            self.cursor_hide_timer.start()
+
+    # ------------------------------------------------------------------
+    # Cursor hit-testing
+    # ------------------------------------------------------------------
+    def _cursor_over_app(self) -> bool:
+        """True only if the window actually under the mouse belongs to this player."""
+        if _user32 is not None:
+            point = wintypes.POINT()
+            if not _user32.GetCursorPos(ctypes.byref(point)):
+                return False
+            pid = wintypes.DWORD()
+            _user32.GetWindowThreadProcessId(_user32.WindowFromPoint(point), ctypes.byref(pid))
+            return pid.value == os.getpid()
+        return QApplication.topLevelAt(QCursor.pos()) is not None
+
+    def _cursor_over(self, window: QWidget) -> bool:
+        # underMouse() can stay True after a widget is hidden, so test geometry instead
+        return (
+            window.isVisible()
+            and window.geometry().contains(QCursor.pos())
+            and self._cursor_over_app()
+        )
 
     # ------------------------------------------------------------------
     # Edge / Corner Resize Detection (works across all child widgets)
@@ -391,14 +478,23 @@ class MeVideo(QMainWindow):
     def _load_json(self, path: Path, default):
         if path.exists():
             try:
-                return json.loads(path.read_text(encoding="utf-8"))
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return data if isinstance(data, type(default)) else default
             except Exception:
                 return default
         return default
 
     def _save_json(self, path: Path, data):
+        # Write to a temp file first so a crash can't leave a truncated file behind
         try:
-            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            text = json.dumps(data, indent=2)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            try:
+                os.replace(tmp, path)
+            except OSError:
+                path.write_text(text, encoding="utf-8")
+                tmp.unlink(missing_ok=True)
         except Exception:
             pass
 
@@ -421,6 +517,9 @@ class MeVideo(QMainWindow):
             return
         if self.current_file and self.mpv:
             try:
+                # While mpv is still switching files, time_pos belongs to another video
+                if self.mpv.path != self.current_file:
+                    return
                 pos = self.mpv.time_pos
                 dur = self.mpv.duration
                 if pos is not None and dur is not None and dur > 15:
@@ -462,6 +561,7 @@ class MeVideo(QMainWindow):
 
         self.title_label = QLabel("MeVideo")
         self.title_label.setObjectName("TitleLabel")
+        self.title_label.setMinimumWidth(1)  # long file names must not push the window buttons out
         tb_layout.addWidget(self.title_label, 1)
 
         self.pin_btn = QPushButton()
@@ -833,7 +933,7 @@ class MeVideo(QMainWindow):
                 }
             """
 
-        self.setStyleSheet(container_css + bars_css + f"""
+        css = container_css + bars_css + f"""
             #TitleLabel {{
                 color: #e4e4ec;
                 background: transparent;
@@ -969,7 +1069,10 @@ class MeVideo(QMainWindow):
                 border-radius: 6px;
                 padding: 3px 6px;
             }}
-        """)
+        """
+        if css != self._applied_css:  # re-polishing the whole window is expensive
+            self._applied_css = css
+            self.setStyleSheet(css)
 
         if self.always_on_top:
             self.pin_btn.setStyleSheet(f"background-color: {accent}; border-radius: 6px;")
@@ -1123,29 +1226,29 @@ class MeVideo(QMainWindow):
         menu.setStyleSheet(self._context_menu_style())
         menu.aboutToHide.connect(lambda: setattr(self, "_app_menu_closed_at", time.monotonic()))
 
-        open_act = QAction("Open a File...", self)
+        open_act = QAction("Open a File...", menu)
         open_act.triggered.connect(self.open_file_dialog)
         menu.addAction(open_act)
 
-        open_multi_act = QAction("Open Multiple Videos...", self)
+        open_multi_act = QAction("Open Multiple Videos...", menu)
         open_multi_act.triggered.connect(self.open_multiple_files_dialog)
         menu.addAction(open_multi_act)
 
         add_pl_menu = menu.addMenu("Add to Playlist")
         add_pl_menu.setEnabled(bool(self.current_file))
-        new_pl_act = QAction("+ New Playlist...", self)
+        new_pl_act = QAction("+ New Playlist...", menu)
         new_pl_act.triggered.connect(self.add_current_to_new_playlist)
         add_pl_menu.addAction(new_pl_act)
         if self.playlists:
             add_pl_menu.addSeparator()
             for pl_name in sorted(self.playlists.keys(), key=str.lower):
-                act = QAction(pl_name, self)
+                act = QAction(pl_name, menu)
                 act.triggered.connect(lambda checked, n=pl_name: self.add_current_to_playlist(n))
                 add_pl_menu.addAction(act)
 
         pl_list_menu = menu.addMenu("Playlists")
         if not self.playlists:
-            empty_pl = QAction("No playlists yet", self)
+            empty_pl = QAction("No playlists yet", menu)
             empty_pl.setEnabled(False)
             pl_list_menu.addAction(empty_pl)
         else:
@@ -1153,17 +1256,17 @@ class MeVideo(QMainWindow):
                 videos = self.playlists.get(pl_name, [])
                 sub = pl_list_menu.addMenu(f"{pl_name} ({len(videos)})")
                 if not videos:
-                    em = QAction("Empty playlist", self)
+                    em = QAction("Empty playlist", menu)
                     em.setEnabled(False)
                     sub.addAction(em)
                 else:
-                    play_all_act = QAction("Play All", self)
+                    play_all_act = QAction("Play All", menu)
                     play_all_act.triggered.connect(lambda checked, n=pl_name: self.play_saved_playlist(n))
                     sub.addAction(play_all_act)
                     sub.addSeparator()
                     for vp in videos:
                         name = os.path.basename(vp)
-                        v_act = QAction(name, self)
+                        v_act = QAction(name, menu)
                         if not os.path.isfile(vp):
                             v_act.setText(f"{name} (missing)")
                             v_act.setEnabled(False)
@@ -1173,51 +1276,52 @@ class MeVideo(QMainWindow):
                             )
                         sub.addAction(v_act)
                 sub.addSeparator()
-                del_act = QAction("Delete Playlist", self)
+                del_act = QAction("Delete Playlist", menu)
                 del_act.triggered.connect(lambda checked, n=pl_name: self.delete_playlist(n))
                 sub.addAction(del_act)
 
         menu.addSeparator()
 
-        fav_sb_act = QAction("Favorites Sidebar", self)
+        fav_sb_act = QAction("Favorites Sidebar", menu)
         fav_sb_act.triggered.connect(lambda: self.toggle_sidebar("favorites"))
         menu.addAction(fav_sb_act)
 
-        pl_sb_act = QAction("Current Playlist Sidebar", self)
+        pl_sb_act = QAction("Current Playlist Sidebar", menu)
         pl_sb_act.triggered.connect(lambda: self.toggle_sidebar("playlist"))
         menu.addAction(pl_sb_act)
 
         hist_enabled = bool(self.settings.get("track_watch_history", True))
-        hist_sb_act = QAction("Watch History Sidebar" if hist_enabled else "Watch History Sidebar (Locked)", self)
+        hist_sb_act = QAction("Watch History Sidebar" if hist_enabled else "Watch History Sidebar (Locked)", menu)
         hist_sb_act.setEnabled(hist_enabled)
         hist_sb_act.triggered.connect(lambda: self.toggle_sidebar("history"))
         menu.addAction(hist_sb_act)
 
         menu.addSeparator()
 
-        hide_resume_act = QAction("Hide Resume Button", self)
+        hide_resume_act = QAction("Hide Resume Button", menu)
         hide_resume_act.setCheckable(True)
         hide_resume_act.setChecked(bool(self.settings.get("hide_resume_button", False)))
         hide_resume_act.triggered.connect(self.toggle_hide_resume_setting)
         menu.addAction(hide_resume_act)
 
-        hide_arrows_act = QAction("Hide Side Arrows", self)
+        hide_arrows_act = QAction("Hide Side Arrows", menu)
         hide_arrows_act.setCheckable(True)
         hide_arrows_act.setChecked(bool(self.settings.get("hide_side_arrows", False)))
         hide_arrows_act.triggered.connect(self.toggle_hide_side_arrows_setting)
         menu.addAction(hide_arrows_act)
 
-        auto_next_act = QAction("Auto-Play Next Video", self)
+        auto_next_act = QAction("Auto-Play Next Video", menu)
         auto_next_act.setCheckable(True)
         auto_next_act.setChecked(bool(self.settings.get("auto_play_next", True)))
         auto_next_act.triggered.connect(self.toggle_auto_play_next_setting)
         menu.addAction(auto_next_act)
 
-        settings_act = QAction("Settings...", self)
+        settings_act = QAction("Settings...", menu)
         settings_act.triggered.connect(self.open_settings_dialog)
         menu.addAction(settings_act)
 
         menu.exec(self.menu_btn.mapToGlobal(QPoint(0, self.menu_btn.height() + 4)))
+        menu.deleteLater()
 
     def _remove_favorite_by_path(self, path: str):
         if path in self.favorites:
@@ -1255,6 +1359,7 @@ class MeVideo(QMainWindow):
             self._refresh_resume_visibility()
             self._refresh_side_arrows()
             self._sync_sidebar()
+        dlg.deleteLater()
 
     # ------------------------------------------------------------------
     # Playlists Management
@@ -1262,12 +1367,13 @@ class MeVideo(QMainWindow):
     def add_current_to_new_playlist(self):
         if not self.current_file:
             return
+        video = self.current_file  # auto-play may move on while the dialog is open
         name, ok = QInputDialog.getText(self, "New Playlist", "Playlist name:")
         if ok and name.strip():
             name = name.strip()
             self.playlists.setdefault(name, [])
-            if self.current_file not in self.playlists[name]:
-                self.playlists[name].append(self.current_file)
+            if video not in self.playlists[name]:
+                self.playlists[name].append(video)
             self._save_json(PLAYLISTS_FILE, self.playlists)
 
     def add_current_to_playlist(self, name: str):
@@ -1293,23 +1399,28 @@ class MeVideo(QMainWindow):
     # File Opening & Folder Scanning
     # ------------------------------------------------------------------
     def _scan_folder(self, file_path: str):
-        folder = Path(file_path).parent
-        videos = sorted(
-            [
-                str(p) for p in folder.iterdir()
-                if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
-            ],
-            key=lambda x: os.path.basename(x).lower()
-        )
+        try:
+            # scandir gets the file type with the listing: no extra stat per file
+            with os.scandir(Path(file_path).parent) as entries:
+                videos = [
+                    e.path for e in entries
+                    if os.path.splitext(e.name)[1].lower() in VIDEO_EXTENSIONS and e.is_file()
+                ]
+        except OSError:
+            videos = [file_path]
+        videos.sort(key=lambda x: os.path.basename(x).lower())
         self.playlist = videos
         try:
             self.current_index = self.playlist.index(str(Path(file_path).resolve()))
         except ValueError:
             self.current_index = -1
             for i, v in enumerate(self.playlist):
-                if os.path.samefile(v, file_path):
-                    self.current_index = i
-                    break
+                try:
+                    if os.path.samefile(v, file_path):
+                        self.current_index = i
+                        break
+                except OSError:
+                    pass
 
     def _update_fav_icon(self):
         if self.current_file and self.current_file in self.favorites:
@@ -1338,7 +1449,7 @@ class MeVideo(QMainWindow):
             self,
             "Open Video File",
             "",
-            "Video Files (*.mp4 *.mkv *.avi *.mov *.webm *.wmv *.flv *.m4v *.mpg *.ts);;All Files (*)"
+            "Video Files (*.mp4 *.mkv *.avi *.mov *.webm *.wmv *.flv *.m4v *.mpg *.mpeg *.ts *.m2ts *.3gp *.ogv);;All Files (*)"
         )
         if file_path:
             self.load_file(file_path)
@@ -1348,7 +1459,7 @@ class MeVideo(QMainWindow):
             self,
             "Open Multiple Videos",
             "",
-            "Video Files (*.mp4 *.mkv *.avi *.mov *.webm *.wmv *.flv *.m4v *.mpg *.ts);;All Files (*)"
+            "Video Files (*.mp4 *.mkv *.avi *.mov *.webm *.wmv *.flv *.m4v *.mpg *.mpeg *.ts *.m2ts *.3gp *.ogv);;All Files (*)"
         )
         if files:
             resolved = [str(Path(f).resolve()) for f in files if os.path.isfile(f)]
@@ -1373,30 +1484,30 @@ class MeVideo(QMainWindow):
     def _refresh_side_arrows(self, gpos: QPoint = None):
         if not hasattr(self, "left_arrow_btn"):
             return
-        hide_pref = bool(self.settings.get("hide_side_arrows", False))
-        self._position_side_arrows()
-        if hide_pref or gpos is None:
-            self.left_arrow_btn.hide()
-            self.right_arrow_btn.hide()
-            return
-
-        geo = self.geometry()
-        edge_zone = 72
-        in_vertical = (geo.y() + 40) <= gpos.y() <= (geo.y() + geo.height() - 60)
-        near_left = in_vertical and (geo.x() <= gpos.x() <= geo.x() + edge_zone)
-        near_right = in_vertical and (geo.x() + geo.width() - edge_zone <= gpos.x() <= geo.x() + geo.width())
-
-        if near_left or self.left_arrow_btn.underMouse():
-            self.left_arrow_btn.show()
-            self.left_arrow_btn.raise_()
-        else:
-            self.left_arrow_btn.hide()
-
-        if near_right or self.right_arrow_btn.underMouse():
-            self.right_arrow_btn.show()
-            self.right_arrow_btn.raise_()
-        else:
-            self.right_arrow_btn.hide()
+        near_left = near_right = False
+        if (
+            gpos is not None
+            and not self.settings.get("hide_side_arrows", False)
+            and not self.isMinimized()
+            and QApplication.activeModalWidget() is None
+            and QApplication.activePopupWidget() is None
+        ):
+            geo = self.geometry()
+            edge_zone = 72
+            if (geo.y() + 40) <= gpos.y() <= (geo.y() + geo.height() - 60):
+                near_left = geo.x() <= gpos.x() <= geo.x() + edge_zone
+                # The open sidebar occupies the right edge; don't cover its items
+                near_right = (
+                    not self.sidebar.is_open
+                    and geo.x() + geo.width() - edge_zone <= gpos.x() <= geo.x() + geo.width()
+                )
+        for button, near in ((self.left_arrow_btn, near_left), (self.right_arrow_btn, near_right)):
+            if not near:
+                button.hide()
+            elif not button.isVisible():
+                self._position_side_arrows()
+                button.show()
+                button.raise_()
 
     def toggle_hide_side_arrows_setting(self):
         self.settings["hide_side_arrows"] = not bool(self.settings.get("hide_side_arrows", False))
@@ -1421,6 +1532,9 @@ class MeVideo(QMainWindow):
                 self._pre_fav_lock_playlist = list(self.playlist)
 
         self.eof_handled = False
+        self._loaded_at = time.monotonic()
+        self._title_restore_timer.stop()
+        self._mixer_state.clear()
         try:
             self.mpv.af = ""
         except Exception:
@@ -1428,7 +1542,7 @@ class MeVideo(QMainWindow):
         self.set_upscale_mode("off")
         self.mpv.play(self.current_file)
         self.mpv.pause = False
-        self.play_btn.setIcon(make_icon("pause", "#ffffff", 18))
+        self._set_play_icon(True)
         self.title_label.setText(os.path.basename(self.current_file))
         self._update_fav_icon()
 
@@ -1459,7 +1573,7 @@ class MeVideo(QMainWindow):
             self.eof_handled = False
             self.seek_to(0.0)
             self.mpv.pause = False
-            self.play_btn.setIcon(make_icon("pause", "#ffffff", 18))
+            self._set_play_icon(True)
             self.resume_container.hide()
 
     def enable_hide_resume_toggle(self):
@@ -1521,7 +1635,7 @@ class MeVideo(QMainWindow):
             self.eof_handled = False
             self.seek_to(0.0)
             self.mpv.pause = False
-            self.play_btn.setIcon(make_icon("pause", "#ffffff", 18))
+            self._set_play_icon(True)
             return
 
         if not auto_next:
@@ -1529,10 +1643,10 @@ class MeVideo(QMainWindow):
                 self.eof_handled = False
                 self.seek_to(0.0)
                 self.mpv.pause = False
-                self.play_btn.setIcon(make_icon("pause", "#ffffff", 18))
+                self._set_play_icon(True)
                 return
             self.mpv.pause = True
-            self.play_btn.setIcon(make_icon("play", "#ffffff", 18))
+            self._set_play_icon(False)
             if not bool(self.settings.get("hide_resume_button", False)):
                 self.resume_btn.setText("Replay")
                 self.resume_container.show()
@@ -1557,13 +1671,13 @@ class MeVideo(QMainWindow):
     # Right-Click Context Menu on Video
     # ------------------------------------------------------------------
     def _build_tracks_submenu_items(self, menu: QMenu):
-        load_sub_action = QAction("Load External Subtitle...", self)
+        load_sub_action = QAction("Load External Subtitle...", menu)
         load_sub_action.triggered.connect(self._open_subtitle_dialog)
         menu.addAction(load_sub_action)
 
         sub_delay_menu = menu.addMenu("Subtitle Delay")
         for label, delta in [("+0.5s", 0.5), ("-0.5s", -0.5), ("Reset (0s)", None)]:
-            act = QAction(label, self)
+            act = QAction(label, menu)
             act.triggered.connect(lambda checked, d=delta: self._adjust_sub_delay(d))
             sub_delay_menu.addAction(act)
 
@@ -1571,14 +1685,14 @@ class MeVideo(QMainWindow):
 
         tracks = self.mpv.track_list or []
         sub_menu = menu.addMenu("Subtitle Tracks")
-        no_sub = QAction("Off", self)
+        no_sub = QAction("Off", menu)
         no_sub.triggered.connect(lambda: setattr(self.mpv, "sid", "no"))
         sub_menu.addAction(no_sub)
         for t in tracks:
             if t.get("type") == "sub":
                 tid = t.get("id")
                 title = t.get("title") or t.get("lang") or f"Track {tid}"
-                act = QAction(f"{title}{' (active)' if t.get('selected') else ''}", self)
+                act = QAction(f"{title}{' (active)' if t.get('selected') else ''}", menu)
                 act.triggered.connect(lambda checked, x=tid: setattr(self.mpv, "sid", x))
                 sub_menu.addAction(act)
 
@@ -1587,12 +1701,12 @@ class MeVideo(QMainWindow):
             if t.get("type") == "audio":
                 tid = t.get("id")
                 title = t.get("title") or t.get("lang") or f"Audio {tid}"
-                act = QAction(f"{title}{' (active)' if t.get('selected') else ''}", self)
+                act = QAction(f"{title}{' (active)' if t.get('selected') else ''}", menu)
                 act.triggered.connect(lambda checked, x=tid: setattr(self.mpv, "aid", x))
                 audio_menu.addAction(act)
 
         menu.addSeparator()
-        mixer_act = QAction("Audio Mixer...", self)
+        mixer_act = QAction("Audio Mixer...", menu)
         mixer_act.triggered.connect(self.open_audio_mixer)
         menu.addAction(mixer_act)
 
@@ -1601,17 +1715,17 @@ class MeVideo(QMainWindow):
         menu.setStyleSheet(self._context_menu_style())
 
         is_paused = bool(self.mpv.pause) if self.current_file else True
-        play_act = QAction("Play" if is_paused else "Pause", self)
+        play_act = QAction("Play" if is_paused else "Pause", menu)
         play_act.setEnabled(bool(self.current_file))
         play_act.triggered.connect(self.toggle_play_pause)
         menu.addAction(play_act)
 
-        prev_act = QAction("Previous Video", self)
+        prev_act = QAction("Previous Video", menu)
         prev_act.setEnabled(bool(self.playlist))
         prev_act.triggered.connect(self.play_previous)
         menu.addAction(prev_act)
 
-        next_act = QAction("Next Video", self)
+        next_act = QAction("Next Video", menu)
         next_act.setEnabled(bool(self.playlist))
         next_act.triggered.connect(self.play_next)
         menu.addAction(next_act)
@@ -1619,24 +1733,24 @@ class MeVideo(QMainWindow):
         menu.addSeparator()
 
         is_fav = bool(self.current_file and self.current_file in self.favorites)
-        fav_act = QAction("Remove from Favorites" if is_fav else "Add to Favorites", self)
+        fav_act = QAction("Remove from Favorites" if is_fav else "Add to Favorites", menu)
         fav_act.setEnabled(bool(self.current_file))
         fav_act.triggered.connect(self.toggle_favorite)
         menu.addAction(fav_act)
 
-        hide_resume_act = QAction("Hide Resume Button", self)
+        hide_resume_act = QAction("Hide Resume Button", menu)
         hide_resume_act.setCheckable(True)
         hide_resume_act.setChecked(bool(self.settings.get("hide_resume_button", False)))
         hide_resume_act.triggered.connect(self.toggle_hide_resume_setting)
         menu.addAction(hide_resume_act)
 
-        hide_arrows_act = QAction("Hide Side Arrows", self)
+        hide_arrows_act = QAction("Hide Side Arrows", menu)
         hide_arrows_act.setCheckable(True)
         hide_arrows_act.setChecked(bool(self.settings.get("hide_side_arrows", False)))
         hide_arrows_act.triggered.connect(self.toggle_hide_side_arrows_setting)
         menu.addAction(hide_arrows_act)
 
-        auto_next_act = QAction("Auto-Play Next Video", self)
+        auto_next_act = QAction("Auto-Play Next Video", menu)
         auto_next_act.setCheckable(True)
         auto_next_act.setChecked(bool(self.settings.get("auto_play_next", True)))
         auto_next_act.triggered.connect(self.toggle_auto_play_next_setting)
@@ -1647,14 +1761,14 @@ class MeVideo(QMainWindow):
         speed_menu = menu.addMenu("Playback Speed")
         current_speed = self.speed_combo.currentText()
         for s in ["0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x", "2.5x", "3.0x"]:
-            act = QAction(f"{s}{'  ✓' if s == current_speed else ''}", self)
+            act = QAction(f"{s}{'  ✓' if s == current_speed else ''}", menu)
             act.triggered.connect(lambda checked, val=s: self.speed_combo.setCurrentText(val))
             speed_menu.addAction(act)
 
         aspect_menu = menu.addMenu("Aspect Ratio")
         current_aspect = self.aspect_combo.currentText()
         for a in ["Auto", "16:9", "4:3", "21:9", "1:1"]:
-            act = QAction(f"{a}{'  ✓' if a == current_aspect else ''}", self)
+            act = QAction(f"{a}{'  ✓' if a == current_aspect else ''}", menu)
             act.triggered.connect(lambda checked, val=a: self.aspect_combo.setCurrentText(val))
             aspect_menu.addAction(act)
 
@@ -1668,7 +1782,7 @@ class MeVideo(QMainWindow):
         ]
         for label, mode in presets:
             mark = "  ✓" if self.current_upscale_mode == mode else ""
-            act = QAction(f"{label}{mark}", self)
+            act = QAction(f"{label}{mark}", menu)
             act.triggered.connect(lambda checked, m=mode: self.set_upscale_mode(m))
             upscale_menu.addAction(act)
 
@@ -1680,58 +1794,66 @@ class MeVideo(QMainWindow):
                 for gf in glsl_files:
                     mode_id = f"shader:{gf.name}"
                     mark = "  ✓" if self.current_upscale_mode == mode_id else ""
-                    act = QAction(f"Shader: {gf.stem}{mark}", self)
+                    act = QAction(f"Shader: {gf.stem}{mark}", menu)
                     act.triggered.connect(lambda checked, p=str(gf), m=mode_id: self.set_upscale_mode(m, p))
                     upscale_menu.addAction(act)
 
         sub_audio_menu = menu.addMenu("Subtitles && Audio")
         self._build_tracks_submenu_items(sub_audio_menu)
 
-        ctx_mixer_act = QAction("Audio Mixer...", self)
+        ctx_mixer_act = QAction("Audio Mixer...", menu)
         ctx_mixer_act.triggered.connect(self.open_audio_mixer)
         menu.addAction(ctx_mixer_act)
 
         menu.addSeparator()
 
-        snap_act = QAction("Take Screenshot", self)
+        snap_act = QAction("Take Screenshot", menu)
         snap_act.setEnabled(bool(self.current_file))
         snap_act.triggered.connect(self.take_screenshot)
         menu.addAction(snap_act)
 
-        del_act = QAction("Move to Recycle Bin...", self)
+        del_act = QAction("Move to Recycle Bin...", menu)
         del_act.setEnabled(bool(self.current_file))
         del_act.triggered.connect(self.delete_current_video)
         menu.addAction(del_act)
 
         menu.addSeparator()
 
-        fav_sb_act = QAction("Favorites Sidebar", self)
+        fav_sb_act = QAction("Favorites Sidebar", menu)
         fav_sb_act.triggered.connect(lambda: self.toggle_sidebar("favorites"))
         menu.addAction(fav_sb_act)
 
-        pl_sb_act = QAction("Current Queue Sidebar", self)
+        pl_sb_act = QAction("Current Queue Sidebar", menu)
         pl_sb_act.triggered.connect(lambda: self.toggle_sidebar("playlist"))
         menu.addAction(pl_sb_act)
 
-        settings_act = QAction("Settings...", self)
+        settings_act = QAction("Settings...", menu)
         settings_act.triggered.connect(self.open_settings_dialog)
         menu.addAction(settings_act)
 
         menu.exec(global_pos)
+        menu.deleteLater()
 
     def open_audio_mixer(self):
-        dlg = AudioMixerDialog(self.mpv, self)
+        dlg = AudioMixerDialog(self.mpv, self, self._mixer_state)
         dlg.exec()
+        dlg.deleteLater()
 
     def show_tracks_menu(self):
         menu = QMenu(self)
         menu.setStyleSheet(self._context_menu_style())
         self._build_tracks_submenu_items(menu)
         menu.exec(self.sub_btn.mapToGlobal(QPoint(0, -140)))
+        menu.deleteLater()
 
     # ------------------------------------------------------------------
     # Playback Controls
     # ------------------------------------------------------------------
+    def _set_play_icon(self, playing: bool):
+        if playing != self._playing_icon:
+            self._playing_icon = playing
+            self.play_btn.setIcon(make_icon("pause" if playing else "play", "#ffffff", 18))
+
     def toggle_play_pause(self):
         if not self.current_file:
             return
@@ -1740,12 +1862,11 @@ class MeVideo(QMainWindow):
             self.eof_handled = False
             self.seek_to(0.0)
             self.mpv.pause = False
-            self.play_btn.setIcon(make_icon("pause", "#ffffff", 18))
+            self._set_play_icon(True)
             self.resume_container.hide()
             return
         self.mpv.pause = not bool(self.mpv.pause)
-        icon_name = "play" if self.mpv.pause else "pause"
-        self.play_btn.setIcon(make_icon(icon_name, "#ffffff", 18))
+        self._set_play_icon(not self.mpv.pause)
 
     def seek_to(self, seconds: float):
         if not self.current_file:
@@ -1764,15 +1885,14 @@ class MeVideo(QMainWindow):
             pass
 
     def _on_seek_released(self):
+        # SeekSlider has already sought to the exact release point; seeking again
+        # from the 0-1000 slider value would land several seconds off on long videos
         self.user_dragging_seek = False
-        if self.video_duration > 0:
-            target = (self.seek_slider.value() / 1000.0) * self.video_duration
-            self.seek_to(target)
 
     def set_volume(self, value: int):
         self.mpv.volume = value
         self.vol_label.setText(f"{value}%")
-        if value == 0:
+        if value == 0 or self.mpv.mute:
             self.mute_btn.setIcon(make_icon("vol_mute", "#f0f0f5", 16))
         elif value < 50:
             self.mute_btn.setIcon(make_icon("vol_low", "#f0f0f5", 16))
@@ -1873,6 +1993,10 @@ class MeVideo(QMainWindow):
             pos = int(self.mpv.time_pos or 0)
             stamp = time.strftime("%Y%m%d_%H%M%S")
             out_file = out_dir / f"{base}_{pos}s_{stamp}.png"
+            n = 2
+            while out_file.exists():  # several shots within one second
+                out_file = out_dir / f"{base}_{pos}s_{stamp}_{n}.png"
+                n += 1
 
             saved = False
             # Try python-mpv command API first (most reliable across libmpv builds)
@@ -1892,9 +2016,12 @@ class MeVideo(QMainWindow):
 
             self._trigger_screenshot_blink()
             self.title_label.setText(f"Saved: {out_file.name}")
-            QTimer.singleShot(2500, lambda: self.title_label.setText(os.path.basename(self.current_file)))
+            self._title_restore_timer.start()
         except Exception as e:
             QMessageBox.warning(self, "Screenshot Error", str(e))
+
+    def _restore_title(self):
+        self.title_label.setText(os.path.basename(self.current_file) if self.current_file else "MeVideo")
 
     def delete_current_video(self):
         if not self.current_file or not os.path.isfile(self.current_file):
@@ -1911,14 +2038,24 @@ class MeVideo(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        # Stop playback first so Windows releases the file lock
-        try:
-            self.mpv.stop()
-        except Exception:
-            pass
+        # Auto-play may have moved on while the question was open
+        was_current = self.current_file == target
 
-        # Small delay / direct moveToTrash
-        moved = QFile.moveToTrash(target)
+        # Stop playback first so Windows releases the file lock
+        if was_current:
+            try:
+                self.mpv.stop()
+            except Exception:
+                pass
+
+        moved = False
+        for _ in range(5):
+            result = QFile.moveToTrash(target)
+            # PyQt6 returns (ok, path_in_trash), and a tuple is always truthy
+            moved = result[0] if isinstance(result, tuple) else bool(result)
+            if moved:
+                break
+            time.sleep(0.1)  # mpv releases the file asynchronously
         if not moved:
             QMessageBox.warning(
                 self,
@@ -1926,36 +2063,54 @@ class MeVideo(QMainWindow):
                 f"Could not move '{name}' to the Recycle Bin. It may be in use by another program."
             )
             # Reload the video if delete failed
-            self.mpv.play(target)
+            if was_current:
+                self.mpv.play(target)
             return
 
         # Remove from current playlist, favorites, history, and saved playlists
-        old_index = self.current_index
-        self.playlist = [p for p in self.playlist if os.path.normcase(p) != os.path.normcase(target)]
-        self.favorites = [p for p in self.favorites if os.path.normcase(p) != os.path.normcase(target)]
+        gone = os.path.normcase(target)
+
+        def keep(paths):
+            return [p for p in paths if os.path.normcase(p) != gone]
+
+        old_index = next(
+            (i for i, p in enumerate(self.playlist) if os.path.normcase(p) == gone), self.current_index
+        )
+        self.playlist = keep(self.playlist)
+        if self._pre_fav_lock_playlist is not None:
+            self._pre_fav_lock_playlist = keep(self._pre_fav_lock_playlist)
+        self.favorites = keep(self.favorites)
         self.history.pop(target, None)
         for pl_name in list(self.playlists.keys()):
-            self.playlists[pl_name] = [
-                p for p in self.playlists[pl_name] if os.path.normcase(p) != os.path.normcase(target)
-            ]
+            self.playlists[pl_name] = keep(self.playlists[pl_name])
         self._save_json(FAVORITES_FILE, self.favorites)
         self._save_json(HISTORY_FILE, self.history)
         self._save_json(PLAYLISTS_FILE, self.playlists)
 
+        if not was_current:
+            if self.current_file in self.playlist:
+                self.current_index = self.playlist.index(self.current_file)
+            if self.sidebar.is_open:
+                self._sync_sidebar()
+            return
+
         # Play next available video or reset UI
+        self.current_file = None
         if self.playlist:
             next_idx = min(max(0, old_index), len(self.playlist) - 1)
             self.load_file(self.playlist[next_idx], custom_playlist=self.playlist)
         else:
-            self.current_file = None
             self.current_index = -1
             self.pending_resume_pos = None
             self.resume_container.hide()
+            self._title_restore_timer.stop()
             self.title_label.setText("MeVideo")
             self.time_current.setText("00:00")
             self.time_total.setText("00:00")
+            self.video_duration = 0.0
+            self.seek_slider.set_duration(0.0)
             self.seek_slider.setValue(0)
-            self.play_btn.setIcon(make_icon("play", "#ffffff", 18))
+            self._set_play_icon(False)
             self._update_fav_icon()
             if self.sidebar.is_open:
                 self._sync_sidebar()
@@ -1965,14 +2120,21 @@ class MeVideo(QMainWindow):
             self, "Open Subtitle", "", "Subtitles (*.srt *.ass *.ssa *.vtt *.sub)"
         )
         if sub_path:
-            self.mpv.sub_add(sub_path, "select")
+            self._add_subtitle(sub_path)
+
+    def _add_subtitle(self, path: str):
+        # mpv raises if nothing is playing or the file is unreadable
+        try:
+            self.mpv.sub_add(path, "select")
+        except Exception:
+            pass
 
     def step_frame_forward(self):
         if not self.current_file or not self.mpv:
             return
         try:
             self.mpv.command("frame-step")
-            self.play_btn.setIcon(make_icon("play", "#ffffff", 18))
+            self._set_play_icon(False)
         except Exception:
             pass
 
@@ -1981,7 +2143,7 @@ class MeVideo(QMainWindow):
             return
         try:
             self.mpv.command("frame-back-step")
-            self.play_btn.setIcon(make_icon("play", "#ffffff", 18))
+            self._set_play_icon(False)
         except Exception:
             pass
 
@@ -2009,20 +2171,36 @@ class MeVideo(QMainWindow):
 
     def toggle_always_on_top(self):
         self.always_on_top = not self.always_on_top
-        flags = self.windowFlags()
         accent = self._get_accent_color()
         if self.always_on_top:
-            flags |= Qt.WindowType.WindowStaysOnTopHint
             self.pin_btn.setStyleSheet(f"background-color: {accent}; border-radius: 6px;")
             self.pin_btn.setIcon(make_icon("pin", "#ffffff", 15))
         else:
-            flags &= ~Qt.WindowType.WindowStaysOnTopHint
             self.pin_btn.setStyleSheet("")
             self.pin_btn.setIcon(make_icon("pin", "#c8c8d8", 15))
-        self.setWindowFlags(flags)
-        self.show()
+        self._apply_topmost()
+
+    def _apply_topmost(self):
+        """Change z-order in place. setWindowFlags() would recreate the window (flicker,
+        lost overlays). Owned overlay windows follow the player automatically."""
+        flags = self.windowFlags()
+        if self.always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        else:
+            flags &= ~Qt.WindowType.WindowStaysOnTopHint
+        self.overrideWindowFlags(flags)
+        if _user32 is not None:
+            # HWND_TOPMOST / HWND_NOTOPMOST with SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+            _user32.SetWindowPos(int(self.winId()), -1 if self.always_on_top else -2, 0, 0, 0, 0, 0x13)
+        elif self.windowHandle():
+            self.windowHandle().setFlags(flags)
 
     def toggle_maximize(self):
+        if self.is_fullscreen:
+            # Leave fullscreen properly, landing maximized
+            self._was_maximized_before_fullscreen = True
+            self.toggle_fullscreen()
+            return
         if self.isMaximized():
             self.showNormal()
         else:
@@ -2060,32 +2238,36 @@ class MeVideo(QMainWindow):
         bar.raise_()
         self.controls_visible = True
 
+    def _leave_fullscreen_ui(self):
+        """Dock both bars again. Shared by every way of leaving fullscreen."""
+        self.cursor_hide_timer.stop()
+        self._restore_fullscreen_cursor()
+        self._ensure_bottom_bar_visible_on_exit_fullscreen()
+
+        self.title_bar.hide()
+        self.title_bar.translucent_mode = False
+        self.title_bar._fade_timer.stop()
+        self.title_bar.setWindowOpacity(1.0)  # before re-parenting, same reason as control_bar
+        self.title_bar.setParent(self.container)
+        self.title_bar.setWindowFlags(Qt.WindowType.Widget)
+        self.title_bar.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        self.title_bar.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, False)
+        self.title_bar.reset_for_dock()
+        self.root_layout.insertWidget(0, self.title_bar)
+        self.title_bar.show()
+        self.top_bar_visible = True
+
+        self.size_grip.show()
+        self._apply_styles(fullscreen=False)
+        self.fs_btn.setIcon(make_icon("fullscreen", "#f0f0f5", 16))
+        self._apply_resize_cursor(None)
+
     def toggle_fullscreen(self):
         if self.is_fullscreen:
             self.is_fullscreen = False
             was_max = self._was_maximized_before_fullscreen
             self._was_maximized_before_fullscreen = False
-            self.cursor_hide_timer.stop()
-            self._restore_fullscreen_cursor()
-            self._ensure_bottom_bar_visible_on_exit_fullscreen()
-
-            self.title_bar.hide()
-            self.title_bar.translucent_mode = False
-            self.title_bar._fade_timer.stop()
-            self.title_bar.setWindowOpacity(1.0)  # before re-parenting, same reason as control_bar
-            self.title_bar.setParent(self.container)
-            self.title_bar.setWindowFlags(Qt.WindowType.Widget)
-            self.title_bar.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-            self.title_bar.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, False)
-            self.title_bar.reset_for_dock()
-            self.root_layout.insertWidget(0, self.title_bar)
-            self.title_bar.show()
-            self.top_bar_visible = True
-
-            self.size_grip.show()
-            self._apply_styles(fullscreen=False)
-            self.fs_btn.setIcon(make_icon("fullscreen", "#f0f0f5", 16))
-            self._apply_resize_cursor(None)
+            self._leave_fullscreen_ui()
             if was_max:
                 # Transition straight to maximized without an intermediate showNormal()
                 # frame so the video canvas does not briefly shrink/glitch.
@@ -2111,11 +2293,12 @@ class MeVideo(QMainWindow):
                 self.root_layout.removeWidget(bar)
                 bar.translucent_mode = True
                 bar.setParent(self)
+                # Owned tool window: stays above the player, never above other apps
                 bar.setWindowFlags(
                     Qt.WindowType.Tool |
-                    Qt.WindowType.FramelessWindowHint |
-                    Qt.WindowType.WindowStaysOnTopHint
+                    Qt.WindowType.FramelessWindowHint
                 )
+                bar.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
                 bar.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
                 bar.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
                 bar._fade_timer.stop()
@@ -2153,7 +2336,7 @@ class MeVideo(QMainWindow):
             self.title_bar.show()
 
     def _hide_top_bar(self):
-        if self.is_fullscreen and not self.title_bar.underMouse():
+        if self.is_fullscreen and not self._cursor_over(self.title_bar):
             self.title_bar.fade_out()
             self.top_bar_visible = False
 
@@ -2163,8 +2346,10 @@ class MeVideo(QMainWindow):
         if (
             self.sidebar.is_open
             or self._combo_popup_open()
-            or self.control_bar.underMouse()
-            or self.title_bar.underMouse()
+            or self._cursor_over(self.control_bar)
+            or self._cursor_over(self.title_bar)
+            or QApplication.activeModalWidget() is not None
+            or QApplication.activePopupWidget() is not None
         ):
             self.cursor_hide_timer.start()
             return
@@ -2209,56 +2394,85 @@ class MeVideo(QMainWindow):
 
     def _auto_hide_controls(self):
         if self.is_fullscreen and not self.user_dragging_seek:
-            if self.control_bar.underMouse() or self._combo_popup_open():
+            if self._cursor_over(self.control_bar) or self._combo_popup_open():
                 self.hide_timer.start()
                 return
             self._hide_controls()
 
+    def _poll_overlays(self):
+        """Fallback cursor poll: catches fast flicks and the mouse leaving the window."""
+        gpos = QCursor.pos()
+        over_app = (
+            QApplication.activeModalWidget() is None and self._cursor_over_app()
+        )
+        if self.left_arrow_btn.isVisible() or self.right_arrow_btn.isVisible():
+            self._refresh_side_arrows(gpos if over_app else None)
+
+        if not self.is_fullscreen:
+            return
+        geo = self.geometry()
+        inside = over_app and geo.contains(gpos)
+        bottom_zone_top = geo.y() + geo.height() - max(96, self.control_bar.height() + 28)
+        if (
+            (inside and gpos.y() >= bottom_zone_top)
+            or self._cursor_over(self.control_bar)
+            or self._combo_popup_open()
+        ):
+            if not self.controls_visible or not self.control_bar.isVisible():
+                self._show_controls()
+            self.hide_timer.start()
+        elif self.controls_visible and not self.user_dragging_seek and not self.hide_timer.isActive():
+            self.hide_timer.start()
+
+        if inside and gpos.y() <= geo.y() + 64:
+            if not self.top_bar_visible or not self.title_bar.isVisible():
+                self._show_top_bar()
+            elif self.title_bar._fade_dir == 0 and self.title_bar.windowOpacity() < self.title_bar._target_opacity - 0.05:
+                self.title_bar._cur_opacity = self.title_bar._target_opacity
+                self.title_bar.setWindowOpacity(self.title_bar._target_opacity)
+        elif self.top_bar_visible:
+            self._hide_top_bar()
+
+        if self._pending_style_flush and not (
+            self.control_bar._fade_timer.isActive() or self.title_bar._fade_timer.isActive()
+        ):
+            self._pending_style_flush = False
+            self._apply_styles(fullscreen=True)
+
     def _update_playback_state(self):
+        minimized = self.isMinimized()
+        if not minimized and self.isVisible():
+            self._poll_overlays()
         if not self.current_file:
             return
         try:
-            pos = self.mpv.time_pos or 0.0
-            dur = self.mpv.duration or 0.0
-            self.video_duration = dur
-            self.seek_slider.set_duration(dur)
-            self.time_current.setText(format_time(pos))
-            self.time_total.setText(format_time(dur))
+            paused = bool(self.mpv.pause)
+            if not minimized:  # nothing to redraw while minimized
+                pos = self.mpv.time_pos or 0.0
+                dur = self.mpv.duration or 0.0
+                self.video_duration = dur
+                self.seek_slider.set_duration(dur)
+                self.time_current.setText(format_time(pos))
+                self.time_total.setText(format_time(dur))
+                if dur > 0 and not self.user_dragging_seek:
+                    self.seek_slider.setValue(int((pos / dur) * 1000))
+                # keep_open pauses at the end by itself; keep the icon truthful
+                self._set_play_icon(not paused)
+                if not paused and self.settings.get("match_video_accent", False):
+                    self._sample_video_accent_color(force=False)
 
-            if dur > 0 and not self.user_dragging_seek:
-                self.seek_slider.setValue(int((pos / dur) * 1000))
-
-            if self.is_fullscreen:
-                # Fallback cursor-position poll so fast mouse flicks never miss the edge
-                gpos = QCursor.pos()
-                geo = self.geometry()
-                bottom_zone_top = geo.y() + geo.height() - max(96, self.control_bar.height() + 28)
-                in_bottom_zone = geo.contains(gpos) and (gpos.y() >= bottom_zone_top)
-                if in_bottom_zone or self.control_bar.underMouse() or self._combo_popup_open():
-                    if not self.controls_visible or not self.control_bar.isVisible():
-                        self._show_controls()
-                    self.hide_timer.start()
-                elif self.controls_visible and not self.user_dragging_seek and not self.hide_timer.isActive():
-                    self.hide_timer.start()
-                if geo.contains(gpos) and gpos.y() <= geo.y() + 64:
-                    if not self.top_bar_visible or not self.title_bar.isVisible():
-                        self._show_top_bar()
-                    elif self.title_bar._fade_dir == 0 and self.title_bar.windowOpacity() < self.title_bar._target_opacity - 0.05:
-                        self.title_bar._cur_opacity = self.title_bar._target_opacity
-                        self.title_bar.setWindowOpacity(self.title_bar._target_opacity)
-                if getattr(self, "_pending_style_flush", False) and not (
-                    self.control_bar._fade_timer.isActive() or self.title_bar._fade_timer.isActive()
-                ):
-                    self._pending_style_flush = False
-                    self._apply_styles(fullscreen=True)
-
-            if self.settings.get("match_video_accent", False) and not bool(self.mpv.pause):
-                self._sample_video_accent_color(force=False)
-
+            # Right after loading, eof-reached can still describe the previous file
+            if time.monotonic() - self._loaded_at < 0.6:
+                return
             eof_reached = bool(getattr(self.mpv, "eof_reached", False))
             if eof_reached and not self.eof_handled:
                 self.eof_handled = True
                 self._handle_end_of_file()
+            elif not eof_reached and self.eof_handled:
+                # Sought back after the end: re-arm auto-play and drop "Replay"
+                self.eof_handled = False
+                if self.pending_resume_pos is None:
+                    self.resume_container.hide()
         except Exception:
             pass
 
@@ -2341,8 +2555,15 @@ class MeVideo(QMainWindow):
 
     def eventFilter(self, obj, event):
         etype = event.type()
+        if etype not in _FILTERED_EVENTS:  # called for every event in the app: bail early
+            return False
 
-        if etype == QEvent.Type.KeyPress and not self._is_text_input_focused():
+        # An open menu or drop-down needs the arrow keys for itself
+        if (
+            etype == QEvent.Type.KeyPress
+            and QApplication.activePopupWidget() is None
+            and not self._is_text_input_focused()
+        ):
             active_win = QApplication.activeWindow()
             our_windows = (
                 self,
@@ -2355,9 +2576,15 @@ class MeVideo(QMainWindow):
             if active_win in our_windows and self._handle_shortcut_event(event):
                 return True
 
+        # Unaccepted mouse moves are re-delivered to each parent: do hover work once
+        new_move = False
         if etype == QEvent.Type.MouseMove:
             gpos = event.globalPosition().toPoint()
-            self._refresh_side_arrows(gpos)
+            key = (event.timestamp(), gpos.x(), gpos.y())
+            if key != self._last_hover_key:
+                self._last_hover_key = key
+                new_move = True
+                self._refresh_side_arrows(gpos)
 
         if not self.is_fullscreen and not self.isMaximized():
             if etype == QEvent.Type.MouseMove:
@@ -2365,8 +2592,8 @@ class MeVideo(QMainWindow):
                 if self.resize_edges and self.resize_start_geo:
                     self._perform_resize(gpos)
                     return True
-                edges = self._hit_test_edges_global(gpos)
-                self._apply_resize_cursor(edges)
+                if new_move and QApplication.activeModalWidget() is None:
+                    self._apply_resize_cursor(self._hit_test_edges_global(gpos))
             elif etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 gpos = event.globalPosition().toPoint()
                 edges = self._hit_test_edges_global(gpos)
@@ -2389,7 +2616,7 @@ class MeVideo(QMainWindow):
                 self.sidebar.slide_close()
                 return True
 
-        if self.is_fullscreen and etype == QEvent.Type.MouseMove:
+        if self.is_fullscreen and new_move and QApplication.activeModalWidget() is None:
             gpos = event.globalPosition().toPoint()
             self._bump_fullscreen_cursor_timer(gpos)
             global_y = gpos.y()
@@ -2400,11 +2627,11 @@ class MeVideo(QMainWindow):
             if global_y <= top_edge + 64:
                 if not self.top_bar_visible:
                     self._show_top_bar()
-            elif self.top_bar_visible and not self.title_bar.underMouse():
+            elif self.top_bar_visible:
                 self._hide_top_bar()
 
             in_bottom_zone = geo.contains(gpos) and (global_y >= bottom_zone_top)
-            if in_bottom_zone or self.control_bar.underMouse() or self._combo_popup_open():
+            if in_bottom_zone or self._cursor_over(self.control_bar) or self._combo_popup_open():
                 if not self.controls_visible or not self.control_bar.isVisible():
                     self._show_controls()
                 else:
@@ -2412,7 +2639,7 @@ class MeVideo(QMainWindow):
             elif self.controls_visible and not self.user_dragging_seek and not self.hide_timer.isActive():
                 self.hide_timer.start()
 
-        return super().eventFilter(obj, event)
+        return False
 
     def _perform_resize(self, gpos: QPoint):
         delta = gpos - self.resize_start_pos
@@ -2441,7 +2668,7 @@ class MeVideo(QMainWindow):
                 self.load_file(path)
                 break
             elif ext in SUBTITLE_EXTENSIONS and self.current_file:
-                self.mpv.sub_add(path, "select")
+                self._add_subtitle(path)
 
     def mousePressEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.RightButton:
@@ -2496,6 +2723,8 @@ class MeVideo(QMainWindow):
         self.resize_start_pos = None
 
     def mouseDoubleClickEvent(self, event: QMouseEvent):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
         if event.position().y() > self.title_bar.height() or self.is_fullscreen:
             self.toggle_fullscreen()
 
@@ -2508,9 +2737,19 @@ class MeVideo(QMainWindow):
             )
 
     def wheelEvent(self, event: QWheelEvent):
+        dy = event.angleDelta().y()
+        if not dy:  # horizontal scrolling must not change the volume
+            return
+        # Touchpads send many tiny deltas; act once per wheel notch (120 units)
+        if (dy > 0) != (self._wheel_accum > 0):
+            self._wheel_accum = 0
+        self._wheel_accum += dy
+        notches = int(self._wheel_accum / 120)
+        if not notches:
+            return
+        self._wheel_accum -= notches * 120
         step = int(self.settings.get("volume_step", 5))
-        delta = step if event.angleDelta().y() > 0 else -step
-        new_vol = max(0, min(200, self.vol_slider.value() + delta))
+        new_vol = max(0, min(200, self.vol_slider.value() + notches * step))
         self.vol_slider.setValue(new_vol)
         self._show_volume_osd_if_fullscreen()
 
@@ -2544,6 +2783,11 @@ class MeVideo(QMainWindow):
             self.settings["window_width"], self.settings["window_height"] = self._normal_window_size
         self._save_history()
         self._save_settings()
+        # Nothing may touch mpv once it is terminated
+        self._closing = True
+        QApplication.instance().removeEventFilter(self)
+        for timer in (self.ui_timer, self.hide_timer, self._title_restore_timer):
+            timer.stop()
         for bar in (self.title_bar, self.control_bar, self.sidebar, self.left_arrow_btn, self.right_arrow_btn, self.volume_osd, self.favorite_osd, self.screenshot_blink):
             try:
                 bar.close()

@@ -9,10 +9,11 @@ class SideNavArrow(QPushButton):
         self.direction = direction  # "prev" or "next"
         self.setWindowFlags(
             Qt.WindowType.Tool |
-            Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.WindowStaysOnTopHint
+            Qt.WindowType.FramelessWindowHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._accent_hex = None
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedSize(26, 78)  # Horizontally thin, vertically wide
         icon_name = "chevron_left" if direction == "prev" else "chevron_right"
@@ -22,6 +23,9 @@ class SideNavArrow(QPushButton):
         self.set_accent_color("#6366f1")
 
     def set_accent_color(self, hex_color: str):
+        if hex_color == self._accent_hex:
+            return
+        self._accent_hex = hex_color
         c = QColor(hex_color)
         if not c.isValid():
             c = QColor("#6366f1")
@@ -50,14 +54,14 @@ class VolumeOSD(QFrame):
         self.setWindowFlags(
             Qt.WindowType.Tool |
             Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.WindowStaysOnTopHint |
             Qt.WindowType.WindowTransparentForInput
         )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setFixedSize(260, 46)
 
-        self._accent = "#6366f1"
+        self._accent = None
         self._cur_opacity = 0.0
         self._target_opacity = 0.90
         self._fade_dir = 0
@@ -90,9 +94,11 @@ class VolumeOSD(QFrame):
         self.pct_lbl.setStyleSheet("color: #ffffff; font-size: 12px; font-weight: 700; font-family: monospace; background: transparent;")
         lay.addWidget(self.pct_lbl)
 
-        self.set_accent_color(self._accent)
+        self.set_accent_color("#6366f1")
 
     def set_accent_color(self, hex_color: str):
+        if hex_color == self._accent:
+            return
         self._accent = hex_color
         self.bar.setStyleSheet(f"""
             QSlider {{ background: transparent; }}
@@ -181,9 +187,9 @@ class FavoriteOSD(QFrame):
         self.setWindowFlags(
             Qt.WindowType.Tool |
             Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.WindowStaysOnTopHint |
             Qt.WindowType.WindowTransparentForInput
         )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
 

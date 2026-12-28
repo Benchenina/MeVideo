@@ -117,9 +117,9 @@ class AnimatedSideBar(QFrame):
         self.setObjectName("SideBar")
         self.setWindowFlags(
             Qt.WindowType.Tool |
-            Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.WindowStaysOnTopHint
+            Qt.WindowType.FramelessWindowHint
         )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
 
@@ -246,6 +246,7 @@ class AnimatedSideBar(QFrame):
         self._history = {}
         self._fav_dirty = True
         self._hist_dirty = True
+        self._style_tabs()
 
     def _on_queue_item_clicked(self, index: QModelIndex):
         path = index.data(Qt.ItemDataRole.UserRole)
@@ -258,9 +259,10 @@ class AnimatedSideBar(QFrame):
         self._populate()
 
     def set_history_enabled(self, enabled: bool):
-        self.history_enabled = bool(enabled)
-        if hasattr(self, "tab_hist_btn"):
-            self.tab_hist_btn.setVisible(self.history_enabled)
+        enabled = bool(enabled)
+        if enabled == self.history_enabled:
+            return
+        self.history_enabled = enabled
         if not self.history_enabled and self.mode == "history":
             self.mode = "favorites"
         self._style_tabs()
@@ -271,11 +273,13 @@ class AnimatedSideBar(QFrame):
         self.favoriteLockToggled.emit(self.favorites_lock_enabled)
 
     def set_favorites_lock_enabled(self, enabled: bool):
-        self.favorites_lock_enabled = bool(enabled)
-        if hasattr(self, "fav_lock_btn"):
-            self.fav_lock_btn.blockSignals(True)
-            self.fav_lock_btn.setChecked(self.favorites_lock_enabled)
-            self.fav_lock_btn.blockSignals(False)
+        enabled = bool(enabled)
+        if enabled == self.favorites_lock_enabled:
+            return
+        self.favorites_lock_enabled = enabled
+        self.fav_lock_btn.blockSignals(True)
+        self.fav_lock_btn.setChecked(enabled)
+        self.fav_lock_btn.blockSignals(False)
         self._style_fav_lock_btn()
 
     def _style_fav_lock_btn(self):
@@ -327,6 +331,9 @@ class AnimatedSideBar(QFrame):
         self.set_history_enabled(history_enabled)
         self.set_favorites_lock_enabled(favorites_lock_enabled)
         if accent_changed:
+            # Rows bake the accent into their stylesheet, so rebuild them
+            self._fav_dirty = True
+            self._hist_dirty = True
             self._style_tabs()
         self._populate()
 

@@ -327,7 +327,7 @@ class SettingsDialog(QDialog):
     def _add_favorites(self):
         files, _ = QFileDialog.getOpenFileNames(
             self, "Add Favorite Videos", "",
-            "Video Files (*.mp4 *.mkv *.avi *.mov *.webm *.wmv *.flv *.m4v *.mpg *.ts);;All Files (*)"
+            "Video Files (*.mp4 *.mkv *.avi *.mov *.webm *.wmv *.flv *.m4v *.mpg *.mpeg *.ts *.m2ts *.3gp *.ogv);;All Files (*)"
         )
         for f in files:
             rp = str(Path(f).resolve())
@@ -411,7 +411,7 @@ class SettingsDialog(QDialog):
             return
         files, _ = QFileDialog.getOpenFileNames(
             self, f"Add Videos to {name}", "",
-            "Video Files (*.mp4 *.mkv *.avi *.mov *.webm *.wmv *.flv *.m4v *.mpg *.ts);;All Files (*)"
+            "Video Files (*.mp4 *.mkv *.avi *.mov *.webm *.wmv *.flv *.m4v *.mpg *.mpeg *.ts *.m2ts *.3gp *.ogv);;All Files (*)"
         )
         vids = self.playlists.setdefault(name, [])
         for f in files:
@@ -432,9 +432,10 @@ class SettingsDialog(QDialog):
         self._refresh_pl_names_widget(select_name=name)
 
 class AudioMixerDialog(QDialog):
-    def __init__(self, mpv_instance, parent=None):
+    def __init__(self, mpv_instance, parent=None, state: dict = None):
         super().__init__(parent)
         self.mpv = mpv_instance
+        self.state = state if state is not None else {}
         self.setWindowTitle("Audio Mixer")
         self.setMinimumSize(420, 360)
         self.setStyleSheet("""
@@ -547,6 +548,27 @@ class AudioMixerDialog(QDialog):
         layout.addLayout(bot)
 
         self._populate_tracks()
+        self._restore_state()
+
+    def _restore_state(self):
+        """Show the settings already applied to this video, without re-applying them."""
+        self.preset_mode = self.state.get("preset", "default")
+        for key, slider, label in (
+            ("voice", self.voice_slider, self.voice_lbl),
+            ("music", self.music_slider, self.music_lbl),
+        ):
+            value = self.state.get(key, 100)
+            slider.blockSignals(True)
+            slider.setValue(value)
+            slider.blockSignals(False)
+            label.setText(f"{value}%")
+
+    def _remember_state(self):
+        self.state.update(
+            preset=self.preset_mode,
+            voice=self.voice_slider.value(),
+            music=self.music_slider.value(),
+        )
 
     def _populate_tracks(self):
         self.track_combo.blockSignals(True)
@@ -666,6 +688,7 @@ class AudioMixerDialog(QDialog):
 
         af_str = ",".join(filters) if filters else ""
         self._set_af(af_str)
+        self._remember_state()
 
     def reset_audio(self):
         self.preset_mode = "default"
@@ -681,3 +704,4 @@ class AudioMixerDialog(QDialog):
             self.mpv.af = ""
         except Exception:
             pass
+        self._remember_state()

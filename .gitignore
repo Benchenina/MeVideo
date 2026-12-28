@@ -1,0 +1,10 @@
+# Binary runtime (119 MB - exceeds GitHub's 100 MB limit)
+libmpv-2.dll
+*.dll
+
+# Build & cache artifacts
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
